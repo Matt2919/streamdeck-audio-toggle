@@ -1,0 +1,4 @@
+# Build output: build.ps1 creates these
+com.local.audiotoggle.sdPlugin/AudioToggle.exe
+com.local.audiotoggle.sdPlugin/images/
+*.log

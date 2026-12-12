@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Audio Output Toggle</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 8px 12px 12px 0;
+    background: #2d2d2d; color: #d8d8d8;
+    font: 9pt "Segoe UI", sans-serif;
+  }
+  .row { display: flex; align-items: flex-start; margin-bottom: 8px; }
+  .row > label:first-child {
+    flex: 0 0 96px; text-align: right; padding: 5px 10px 0 0; color: #969696;
+  }
+  .field { flex: 1; min-width: 0; }
+  select, input[type=text] {
+    width: 100%; height: 26px; padding: 0 6px;
+    background: #3d3d3d; color: #d8d8d8; border: 1px solid #3d3d3d; border-radius: 3px;
+    font: inherit; outline: none;
+  }
+  select:focus, input[type=text]:focus { border-color: #5a5a5a; }
+  input::placeholder { color: #7a7a7a; }
+  optgroup { color: #969696; }
+  .hint { margin-top: 4px; color: #8a8a8a; line-height: 1.35; }
+  .hint.warn { color: #ffb74d; }
+  .hint.bad { color: #ff6b6b; }
+  .check { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 6px; cursor: pointer; }
+  .check input { margin: 2px 0 0; accent-color: #4fc3f7; }
+  .slot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  hr { border: 0; border-top: 1px solid #3d3d3d; margin: 12px 0 10px 96px; }
+  button {
+    height: 24px; padding: 0 10px; background: #3d3d3d; color: #d8d8d8;
+    border: 1px solid #4a4a4a; border-radius: 3px; font: inherit; cursor: pointer;
+  }
+  button:hover { background: #474747; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <label for="devA"><span class="slot" style="background:#4fc3f7"></span>Output 1</label>
+    <div class="field">
+      <select id="devA"></select>
+      <div class="hint" id="hintA"></div>
+    </div>
+  </div>
+  <div class="row">
+    <label for="labelA">Key label 1</label>
+    <div class="field"><input type="text" id="labelA" maxlength="20"></div>
+  </div>
+
+  <div class="row">
+    <label for="devB"><span class="slot" style="background:#b388ff"></span>Output 2</label>
+    <div class="field">
+      <select id="devB"></select>
+      <div class="hint" id="hintB"></div>
+    </div>
+  </div>
+  <div class="row">
+    <label for="labelB">Key label 2</label>
+    <div class="field"><input type="text" id="labelB" maxlength="20"></div>
+  </div>
+
+  <hr>
+
+  <div class="row">
+    <label>Bluetooth</label>
+    <div class="field">
+      <label class="check"><input type="checkbox" id="autoConnect">
+        <span>Connect the headphones when I switch to them while they're off</span></label>
+      <label class="check"><input type="checkbox" id="fallback">
+        <span>Switch to the other output when the headphones disconnect</span></label>
+    </div>
+  </div>
+  <div class="row">
+    <label>Options</label>
+    <div class="field">
+      <label class="check"><input type="checkbox" id="comms">
+        <span>Switch Discord, Teams and calls too (Windows communications device). Turn this off and Discord stays on its current output.</span></label>
+      <label class="check"><input type="checkbox" id="showLabel">
+        <span>Show the output name on the key</span></label>
+    </div>
+  </div>
+  <div class="row">
+    <label></label>
+    <div class="field"><button id="refresh">Refresh device list</button></div>
+  </div>
+
+<script>
+  let ws, uuid, actionUUID, settings = {}, devices = [];
+  const $ = id => document.getElementById(id);
+  const defaults = { comms: true, autoConnect: true, fallback: true, showLabel: true };
+
+  // Called by Stream Deck when the property inspector opens.
+  function connectElgatoStreamDeckSocket(port, inUUID, registerEvent, info, actionInfo) {
+    uuid = inUUID;
+    const ai = JSON.parse(actionInfo);
+    actionUUID = ai.action;
+    settings = (ai.payload && ai.payload.settings) || {};
+    ws = new WebSocket("ws://127.0.0.1:" + port);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ event: registerEvent, uuid }));
+      requestDevices();
+    };
+    ws.onmessage = e => {
+      const msg = JSON.parse(e.data);
+      if (msg.event === "sendToPropertyInspector" && msg.payload && msg.payload.cmd === "devices") {
+        devices = msg.payload.devices || [];
+        render();
+      } else if (msg.event === "didReceiveSettings") {
+        settings = (msg.payload && msg.payload.settings) || {};
+        render();
+      }
+    };
+    render();
+  }
+
+  function requestDevices() {
+    ws.send(JSON.stringify({ event: "sendToPlugin", action: actionUUID, context: uuid, payload: { cmd: "getDevices" } }));
+  }
+
+  function save() {
+    ws.send(JSON.stringify({ event: "setSettings", context: uuid, payload: settings }));
+  }
+
+  function opt(name) { return name in settings ? !!settings[name] : defaults[name]; }
+
+  function status(d) {
+    const parts = [];
+    if (d.bluetooth) parts.push(d.handsFree ? "Bluetooth hands-free" : "Bluetooth");
+    if (d.state === 2) parts.push("disabled");
+    else if (d.state !== 1) parts.push(d.bluetooth ? "off" : "unplugged");
+    if (d.isDefault) parts.push("current");
+    return parts.length ? "  (" + parts.join(", ") + ")" : "";
+  }
+
+  function fillSelect(slot) {
+    const sel = $("dev" + slot);
+    const id = settings["device" + slot + "Id"], name = settings["device" + slot + "Name"];
+    sel.innerHTML = "";
+    sel.add(new Option("Choose an output…", ""));
+    const groups = [["Available", devices.filter(d => d.state === 1)],
+                    ["Off or unplugged", devices.filter(d => d.state !== 1)]];
+    for (const [label, list] of groups) {
+      if (!list.length) continue;
+      const g = document.createElement("optgroup");
+      g.label = label;
+      for (const d of list) g.appendChild(new Option(d.name + status(d), d.id));
+      sel.appendChild(g);
+    }
+    let match = devices.find(d => d.id === id) || devices.find(d => name && d.name === name);
+    if (!match && (id || name)) {
+      sel.add(new Option((name || "Saved device") + "  (not found)", id || "missing"));
+      sel.value = id || "missing";
+    } else {
+      sel.value = match ? match.id : "";
+    }
+    return match;
+  }
+
+  function hint(slot, d) {
+    const el = $("hint" + slot);
+    el.className = "hint";
+    el.textContent = "";
+    const configured = settings["device" + slot + "Id"] || settings["device" + slot + "Name"];
+    if (!d) {
+      if (configured && devices.length) {
+        el.className = "hint bad";
+        el.textContent = "This device isn't connected to Windows right now. If you unpaired it, pair it again or pick it again here.";
+      }
+      return;
+    }
+    if (d.handsFree) {
+      el.className = "hint warn";
+      el.textContent = "This is the hands-free (call) version of your headphones and sounds worse. Pick the entry without “Hands-Free” for music and games.";
+    } else if (d.bluetooth) {
+      el.textContent = d.state === 1
+        ? "Bluetooth: the key shows a blue badge while they're connected."
+        : "Bluetooth, currently off. Pressing the key will try to connect them first.";
+    } else if (d.state === 2) {
+      el.className = "hint bad";
+      el.textContent = "Disabled in Windows sound settings. Enable it there to switch to it.";
+    }
+  }
+
+  function render() {
+    for (const slot of ["A", "B"]) {
+      const d = fillSelect(slot);
+      hint(slot, d);
+      const input = $("label" + slot);
+      if (document.activeElement !== input) input.value = settings["label" + slot] || "";
+      input.placeholder = d ? d.label : "Device name";
+    }
+    for (const name of Object.keys(defaults)) $(name).checked = opt(name);
+  }
+
+  for (const slot of ["A", "B"]) {
+    $("dev" + slot).addEventListener("change", e => {
+      const d = devices.find(x => x.id === e.target.value);
+      if (!d && e.target.value !== "") return;   // the "not found" entry: keep the saved device
+      settings["device" + slot + "Id"] = d ? d.id : "";
+      settings["device" + slot + "Name"] = d ? d.name : "";
+      save();
+      render();
+    });
+    $("label" + slot).addEventListener("input", e => {
+      settings["label" + slot] = e.target.value;
+      save();
+    });
+  }
+  for (const name of Object.keys(defaults)) {
+    $(name).addEventListener("change", e => { settings[name] = e.target.checked; save(); });
+  }
+  $("refresh").addEventListener("click", requestDevices);
+</script>
+</body>
+</html>

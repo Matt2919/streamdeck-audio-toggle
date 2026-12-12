@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.local.audiotoggle",
+  "Name": "Audio Output Toggle",
+  "Version": "1.0.0.0",
+  "Author": "Local",
+  "Description": "Swap the Windows default audio output between two devices. Handles Bluetooth headphones that are switched off or drop out.",
+  "Category": "Audio Output Toggle",
+  "CategoryIcon": "images/category",
+  "Icon": "images/plugin",
+  "CodePathWin": "AudioToggle.exe",
+  "SDKVersion": 2,
+  "OS": [{ "Platform": "windows", "MinimumVersion": "10" }],
+  "Software": { "MinimumVersion": "6.0" },
+  "Actions": [
+    {
+      "UUID": "com.local.audiotoggle.toggle",
+      "Name": "Toggle Audio Output",
+      "Icon": "images/action",
+      "Tooltip": "Swap the default audio output between two devices",
+      "PropertyInspectorPath": "pi/index.html",
+      "SupportedInMultiActions": true,
+      "Controllers": ["Keypad"],
+      "States": [
+        { "Image": "images/key", "TitleAlignment": "bottom", "FontSize": 11, "ShowTitle": true }
+      ]
+    }
+  ]
+}
