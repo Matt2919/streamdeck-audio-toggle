@@ -1,4 +1,7 @@
 // Stream Deck plugin: one key that swaps the Windows default output between two devices.
+// Holding the key (time is a setting) switches to an optional third "hold" output. The hold
+// output is an override: while it is on, headphone disconnects change nothing. A press or
+// hold then goes back to the last of output 1/2 used, or to the other one if that is off.
 // Bluetooth handling:
 //  - a paired device that is switched off is still listed, so it can be picked at any time;
 //  - pressing the key while the Bluetooth device is off asks Windows to reconnect it,
@@ -8,6 +11,7 @@
 //  - devices are matched by ID and then by name, so re-pairing the headphones still works.
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.WebSockets;
@@ -25,10 +29,14 @@ namespace AudioToggle
         public Dictionary<string, object> Settings = new Dictionary<string, object>();
         public volatile bool Busy;
         public string LastTitle, LastImage;
-        public string LastCurrent;          // "A", "B" or null: which output was the default at the last refresh
-        public string OverrideTitle;        // short status text shown instead of the device name
-        public string OverrideKind;         // "connecting" or "error"
-        public DateTime OverrideUntil;
+        public string LastCurrent;        // "A", "B", "C" or null: which output was the default at the last refresh
+        public string LastAB;             // the last of output 1/2 that was the default
+        public string StatusTitle;        // short status text shown instead of the device name
+        public string StatusKind;         // "connecting" or "error"
+        public DateTime StatusUntil;
+        public Timer HoldTimer;           // fires when the key has been held long enough
+        public int PressId;
+        public bool KeyHeld, HoldFired;
     }
 
     class Snapshot
@@ -152,7 +160,12 @@ namespace AudioToggle
                 case "keyDown":
                     if (inst == null) break;
                     inst.Settings = Dict(payload, "settings");
-                    ThreadPool.QueueUserWorkItem(delegate { Toggle(inst); });
+                    // Without a hold output, or inside a multi-action, act at once.
+                    if (!Configured(inst, "C") || Bool(payload, "isInMultiAction", false)) Queue(inst, false);
+                    else StartHold(inst);
+                    break;
+                case "keyUp":
+                    if (inst != null) EndHold(inst);
                     break;
                 case "propertyInspectorDidAppear":
                     piContext = ctx; piAction = action;
@@ -169,18 +182,74 @@ namespace AudioToggle
 
         // ---------- Switching ----------
 
-        static void Toggle(Instance inst)
+        static void Queue(Instance inst, bool hold)
+        {
+            ThreadPool.QueueUserWorkItem(delegate { Act(inst, hold); });
+        }
+
+        // Key went down: act as a hold if it is still down when the hold time passes.
+        static void StartHold(Instance inst)
+        {
+            lock (inst)
+            {
+                if (inst.HoldTimer != null) inst.HoldTimer.Dispose();
+                inst.KeyHeld = true;
+                inst.HoldFired = false;
+                int id = ++inst.PressId;
+                inst.HoldTimer = new Timer(delegate
+                {
+                    lock (inst)
+                    {
+                        if (!inst.KeyHeld || inst.PressId != id || inst.HoldFired) return;
+                        inst.HoldFired = true;
+                    }
+                    Act(inst, true);
+                }, null, HoldMs(inst), Timeout.Infinite);
+            }
+        }
+
+        // Key came up: a press, unless the hold already fired.
+        static void EndHold(Instance inst)
+        {
+            bool press;
+            lock (inst)
+            {
+                if (!inst.KeyHeld) return;
+                inst.KeyHeld = false;
+                if (inst.HoldTimer != null) { inst.HoldTimer.Dispose(); inst.HoldTimer = null; }
+                press = !inst.HoldFired;
+            }
+            if (press) Queue(inst, false);
+        }
+
+        static int HoldMs(Instance inst)
+        {
+            double seconds = 2;
+            object v;
+            if (inst.Settings.TryGetValue("holdSeconds", out v) && v != null)
+            {
+                try { seconds = Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { }
+            }
+            return (int)(Math.Max(0.3, Math.Min(10, seconds)) * 1000);
+        }
+
+        // Press: swap between output 1 and 2. Hold: switch to the hold output.
+        // Press or hold while on the hold output: leave it.
+        static void Act(Instance inst, bool hold)
         {
             if (inst.Busy) return;
             inst.Busy = true;
             try
             {
+                if (!Configured(inst, "A") && !Configured(inst, "B")) { Fail(inst, "Pick outputs"); return; }
                 var snap = Take();
-                bool hasA = Configured(inst, "A"), hasB = Configured(inst, "B");
-                if (!hasA && !hasB) { Fail(inst, "Pick outputs"); return; }
                 var a = Resolve(inst, snap, "A");
                 var b = Resolve(inst, snap, "B");
-                string cur = Which(snap.DefaultId, a, b);
+                var c = Resolve(inst, snap, "C");
+                string cur = Which(snap.DefaultId, a, b, c);
+
+                if (cur == "C") { LeaveHoldOutput(inst, snap, a, b); return; }
+                if (hold) { EnterHoldOutput(inst, snap, c, cur); return; }
 
                 AudioDevice target;
                 string slot;
@@ -189,40 +258,11 @@ namespace AudioToggle
                 else if (a != null && a.IsActive) { target = a; slot = "A"; }
                 else if (b != null && b.IsActive) { target = b; slot = "B"; }
                 else { target = a ?? b; slot = a != null ? "A" : "B"; }
-
-                if (target == null)
-                {
-                    bool configured = Configured(inst, slot);
-                    Fail(inst, configured ? "Not found" : "Pick output " + (slot == "A" ? "1" : "2"));
-                    return;
-                }
-
-                if (!target.IsActive)
-                {
-                    if (target.State == AudioManager.StateDisabled) { Fail(inst, "Disabled"); return; }
-                    if (!target.Bluetooth) { Fail(inst, "Unplugged"); return; }
-                    if (!Bool(inst.Settings, "autoConnect", true)) { Fail(inst, "Not connected"); return; }
-
-                    ShowStatus(inst, "Connecting", "connecting", ConnectTimeoutMs + 2000, snap);
-                    string err;
-                    bool sent = AudioManager.RequestBluetoothReconnect(target.Id, out err);
-                    Log("reconnect " + target.Name + ": " + (sent ? "requested" : "failed: " + err));
-                    if (!sent || !AudioManager.WaitUntilActive(target.Id, ConnectTimeoutMs))
-                    {
-                        Fail(inst, "Not connected");
-                        return;
-                    }
-                    Thread.Sleep(400);   // let the Bluetooth audio stream settle before routing sound to it
-                }
-
-                AudioManager.SetDefaultOutput(target.Id, Bool(inst.Settings, "comms", true));
-                Log("switched to " + target.Name);
-                inst.LastCurrent = slot;
-                inst.OverrideUntil = DateTime.MinValue;
+                SwitchTo(inst, snap, target, slot);
             }
             catch (Exception ex)
             {
-                Log("toggle failed: " + ex);
+                Log("switch failed: " + ex);
                 Fail(inst, "Error");
             }
             finally
@@ -232,16 +272,83 @@ namespace AudioToggle
             }
         }
 
-        // When the current output goes away (headphones switched off or out of range),
-        // Windows picks some other device. Put the other configured output there instead.
+        // Remembers which of output 1/2 to come back to, then switches to the hold output.
+        static void EnterHoldOutput(Instance inst, Snapshot snap, AudioDevice c, string cur)
+        {
+            string back = cur ?? inst.LastAB ?? Str(inst.Settings, "lastSlot") ?? "A";
+            if (!SwitchTo(inst, snap, c, "C")) return;
+            if (Str(inst.Settings, "lastSlot") != back)
+            {
+                inst.Settings["lastSlot"] = back;
+                Send(Event("setSettings", inst.Context, inst.Settings));
+            }
+        }
+
+        // Back to the last of output 1/2 used. If that one is off (headphones disconnected
+        // during the override), go to the other one straight away, without a reconnect attempt.
+        static void LeaveHoldOutput(Instance inst, Snapshot snap, AudioDevice a, AudioDevice b)
+        {
+            string slot = Str(inst.Settings, "lastSlot") ?? inst.LastAB ?? "A";
+            var target = slot == "B" ? b : a;
+            var other = slot == "B" ? a : b;
+            if ((target == null || !target.IsActive) && other != null && other.IsActive)
+            {
+                target = other;
+                slot = slot == "B" ? "A" : "B";
+            }
+            SwitchTo(inst, snap, target, slot);
+        }
+
+        // Makes the device the default output. A Bluetooth device that is off is reconnected
+        // first if that setting is on. Shows a message on the key and returns false on failure.
+        static bool SwitchTo(Instance inst, Snapshot snap, AudioDevice target, string slot)
+        {
+            if (target == null)
+            {
+                string unset = slot == "C" ? "Set hold" : "Pick output " + (slot == "A" ? "1" : "2");
+                Fail(inst, Configured(inst, slot) ? "Not found" : unset);
+                return false;
+            }
+
+            if (!target.IsActive)
+            {
+                if (target.State == AudioManager.StateDisabled) { Fail(inst, "Disabled"); return false; }
+                if (!target.Bluetooth) { Fail(inst, "Unplugged"); return false; }
+                if (!Bool(inst.Settings, "autoConnect", true)) { Fail(inst, "Not connected"); return false; }
+
+                ShowStatus(inst, "Connecting", "connecting", ConnectTimeoutMs + 2000, snap);
+                string err;
+                bool sent = AudioManager.RequestBluetoothReconnect(target.Id, out err);
+                Log("reconnect " + target.Name + ": " + (sent ? "requested" : "failed: " + err));
+                if (!sent || !AudioManager.WaitUntilActive(target.Id, ConnectTimeoutMs))
+                {
+                    Fail(inst, "Not connected");
+                    return false;
+                }
+                Thread.Sleep(400);   // let the Bluetooth audio stream settle before routing sound to it
+            }
+
+            AudioManager.SetDefaultOutput(target.Id, Bool(inst.Settings, "comms", true));
+            Log("switched to " + target.Name + (slot == "C" ? " (hold output)" : ""));
+            inst.LastCurrent = slot;
+            if (slot != "C") inst.LastAB = slot;
+            inst.StatusUntil = DateTime.MinValue;
+            return true;
+        }
+
+        // When output 1 or 2 goes away (headphones switched off or out of range), Windows
+        // picks some other device. Put the other configured output there instead.
+        // Not while the hold output is on: that is an override, so nothing changes.
         static bool ApplyFallback(Instance inst, Snapshot snap)
         {
             var a = Resolve(inst, snap, "A");
             var b = Resolve(inst, snap, "B");
-            string cur = Which(snap.DefaultId, a, b);
+            var c = Resolve(inst, snap, "C");
+            string cur = Which(snap.DefaultId, a, b, c);
+            if (cur == "A" || cur == "B") inst.LastAB = cur;
             string last = inst.LastCurrent;
             inst.LastCurrent = cur;
-            if (cur != null || last == null || !Bool(inst.Settings, "fallback", true)) return false;
+            if (cur != null || last == null || last == "C" || !Bool(inst.Settings, "fallback", true)) return false;
 
             var lost = last == "A" ? a : b;
             var other = last == "A" ? b : a;
@@ -250,7 +357,7 @@ namespace AudioToggle
             try
             {
                 AudioManager.SetDefaultOutput(other.Id, Bool(inst.Settings, "comms", true));
-                inst.LastCurrent = last == "A" ? "B" : "A";
+                inst.LastCurrent = inst.LastAB = last == "A" ? "B" : "A";
                 Log(lost.Name + " disconnected; switched to " + other.Name);
                 return true;
             }
@@ -265,9 +372,9 @@ namespace AudioToggle
 
         static void ShowStatus(Instance inst, string text, string kind, int ms, Snapshot snap)
         {
-            inst.OverrideTitle = text;
-            inst.OverrideKind = kind;
-            inst.OverrideUntil = DateTime.UtcNow.AddMilliseconds(ms);
+            inst.StatusTitle = text;
+            inst.StatusKind = kind;
+            inst.StatusUntil = DateTime.UtcNow.AddMilliseconds(ms);
             Render(inst, snap ?? Take());
         }
 
@@ -305,20 +412,21 @@ namespace AudioToggle
         {
             var a = Resolve(inst, snap, "A");
             var b = Resolve(inst, snap, "B");
-            string cur = Which(snap.DefaultId, a, b);
-            var btDev = (a != null && a.Bluetooth) ? a : (b != null && b.Bluetooth) ? b : null;
+            var c = Resolve(inst, snap, "C");
+            string cur = Which(snap.DefaultId, a, b, c);
+            var btDev = new[] { a, b, c }.FirstOrDefault(d => d != null && d.Bluetooth);
             int badge = btDev == null ? Icons.BadgeNone : btDev.IsActive ? Icons.BadgeOn : Icons.BadgeOff;
 
             string title, image;
-            bool overrideActive = inst.OverrideUntil > DateTime.UtcNow;
-            if (overrideActive && inst.OverrideKind == "connecting")
+            bool statusActive = inst.StatusUntil > DateTime.UtcNow;
+            if (statusActive && inst.StatusKind == "connecting")
             {
-                title = inst.OverrideTitle;
+                title = inst.StatusTitle;
                 image = Icons.Key(Icons.GlyphFor(btDev), Icons.Busy, Icons.BadgeBusy);
             }
-            else if (overrideActive)
+            else if (statusActive)
             {
-                title = inst.OverrideTitle;
+                title = inst.StatusTitle;
                 image = Icons.Key(Icons.GlyphAlert, Icons.Error, badge);
             }
             else if (!Configured(inst, "A") && !Configured(inst, "B"))
@@ -336,13 +444,18 @@ namespace AudioToggle
                 title = Label(inst, "B", b);
                 image = Icons.Key(Icons.GlyphFor(b), Icons.ColorB, badge);
             }
+            else if (cur == "C")
+            {
+                title = Label(inst, "C", c);
+                image = Icons.Key(Icons.GlyphFor(c), Icons.ColorC, badge, true);
+            }
             else
             {
                 title = "Other";
                 image = Icons.Key(Icons.GlyphVolume, Icons.Neutral, badge);
             }
 
-            if (!Bool(inst.Settings, "showLabel", true) && !overrideActive) title = "";
+            if (!Bool(inst.Settings, "showLabel", true) && !statusActive) title = "";
             if (title != inst.LastTitle)
             {
                 inst.LastTitle = title;
@@ -432,11 +545,12 @@ namespace AudioToggle
             return byName;
         }
 
-        static string Which(string defaultId, AudioDevice a, AudioDevice b)
+        static string Which(string defaultId, AudioDevice a, AudioDevice b, AudioDevice c)
         {
             if (defaultId == null) return null;
             if (a != null && a.Id == defaultId) return "A";
             if (b != null && b.Id == defaultId) return "B";
+            if (c != null && c.Id == defaultId) return "C";
             return null;
         }
 

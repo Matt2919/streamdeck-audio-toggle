@@ -19,10 +19,13 @@ namespace AudioToggle
         public const char GlyphSettings = '';
         public const char GlyphAlert = '';
 
+        public const char GlyphPin = (char)0xE718;
+
         public const int BadgeNone = 0, BadgeOn = 1, BadgeOff = 2, BadgeBusy = 3;
 
         public static readonly Color ColorA = Color.FromArgb(0x4F, 0xC3, 0xF7);   // output 1: blue
         public static readonly Color ColorB = Color.FromArgb(0xB3, 0x88, 0xFF);   // output 2: violet
+        public static readonly Color ColorC = Color.FromArgb(0x66, 0xD1, 0x9E);   // hold output: green
         public static readonly Color Neutral = Color.FromArgb(0x9A, 0x9A, 0xA2);
         public static readonly Color Busy = Color.FromArgb(0xFF, 0xB7, 0x4D);
         public static readonly Color Error = Color.FromArgb(0xFF, 0x6B, 0x6B);
@@ -62,9 +65,10 @@ namespace AudioToggle
         }
 
         // 144x144 key image as a data URL. Results are cached because the key is redrawn often.
-        public static string Key(char glyph, Color color, int badge)
+        // pinned draws a pin in the top-left corner: the hold output (override) is on.
+        public static string Key(char glyph, Color color, int badge, bool pinned = false)
         {
-            string cacheKey = ((int)glyph) + "|" + color.ToArgb() + "|" + badge;
+            string cacheKey = ((int)glyph) + "|" + color.ToArgb() + "|" + badge + "|" + pinned;
             lock (Cache)
             {
                 string hit;
@@ -78,6 +82,12 @@ namespace AudioToggle
                 using (var halo = new SolidBrush(Color.FromArgb(38, color)))
                     g.FillEllipse(halo, 30, 10, 84, 84);
                 DrawGlyph(g, glyph, 50, color, new PointF(72, 52));
+                if (pinned)
+                {
+                    using (var dot = new SolidBrush(color))
+                        g.FillEllipse(dot, 9, 9, 30, 30);
+                    DrawGlyph(g, GlyphPin, 17, Background, new PointF(24, 24));
+                }
                 if (badge != BadgeNone)
                 {
                     Color fill = badge == BadgeOn ? BtOn : badge == BadgeBusy ? Busy : BtOff;
