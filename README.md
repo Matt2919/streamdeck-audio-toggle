@@ -51,3 +51,7 @@ The plugin writes `plugin.log` in its installed folder.
 | `src/Icons.cs` | Key images and manifest icons |
 | `com.local.audiotoggle.sdPlugin/` | Manifest and settings panel (`pi/index.html`) |
 | `build.ps1` | Build and install script |
+
+## License
+
+MIT, see [LICENSE](LICENSE).
